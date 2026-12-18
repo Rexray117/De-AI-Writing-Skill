@@ -8,6 +8,8 @@
     python scan.py --text "待检查的一段话"
     python scan.py 文档.md --json
     python scan.py 文档.md --genre prd
+    python scan.py 文档.md --scene official     # 只按公文词库细看
+    python scan.py --list-scenes                # 列出六场景词库与判断边界
 
 退出码: 0 通过(<=6) | 1 需局部重写(7-9) | 2 推倒重来(>=10)
 """
@@ -168,6 +170,39 @@ def scan_patterns(text, patterns, only=None):
     return hits
 
 
+def scan_templates(text, templates, patterns):
+    """句式模板扫描。与既有 patterns 重叠的，按 dedupe_with 指定跳过，避免同一处算两遍。"""
+    by_id = {pt["id"]: pt for pt in patterns}
+    blocked = []
+    for tpl in templates:
+        for pid in tpl.get("dedupe_with", []):
+            pt = by_id.get(pid)
+            if pt:
+                blocked.append(re.compile(pt["regex"]))
+    hits = []
+    for tpl in templates:
+        for m in re.finditer(tpl["regex"], text):
+            if any(b.search(m.group(0)) for b in blocked):
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            hits.append({"kind": "pattern", "id": tpl["id"], "level": tpl.get("level", "B"),
+                         "syndrome": tpl.get("label", ""), "line": line,
+                         "snippet": m.group(0)[:40], "fix": tpl.get("fix", "")})
+    return hits
+
+
+def scan_service(text, templates):
+    """客服/电商话术：称呼语+语气词+模板句三层叠加即命中，不按场景也查。"""
+    hits = []
+    for tpl in templates:
+        for m in re.finditer(tpl["regex"], text, flags=re.M):
+            line = text.count("\n", 0, m.start()) + 1
+            hits.append({"kind": "pattern", "id": tpl["id"], "level": "B",
+                         "syndrome": "客服模板腔", "line": line,
+                         "snippet": m.group(0)[:40], "fix": tpl.get("fix", "")})
+    return hits
+
+
 def structure_metrics(text, paras):
     chars = len(re.sub(r"\s", "", text))
     sents = [s for p in paras for s in split_sentences(p)]
@@ -215,8 +250,168 @@ EMOTION_MARKS = ["指尖泛白", "指节发白", "心跳漏", "空气凝固", "�
                  "眼底闪过", "瞳孔地震", "心猛地一沉", "一瞬间，他"]
 ASSERTION_WORDS = ["本质上", "不难发现", "众所周知", "显而易见", "毫无疑问", "归根结底"]
 
+# ---------- 分层场景词库（v1.2）：四层词 + 六场景 + 同层共现 ----------
 
-def quantitative_metrics(text, paras, hits):
+WINDOW_CHARS = 600          # 同层共现的观察窗口
+LAYER_HIT_LINE = 3          # 同一层出现多少个不同词算可疑
+CROSS_HIT_LINE = 5          # 跨层合计多少个不同词直接进重写档
+ANCHOR_DIGITS = 3           # 文本里的数字个数达到这个量级，视为有事实锚点
+LEVEL_LADDER = ["未见同层共现", "观察", "高危", "重写档"]
+SCENE_HIT_LINE = 4          # 单场景命中多少个不同词算浓
+
+LAYER_NAMES = {"verbs": "动词", "adjectives": "形容词", "connectors": "连接/过渡",
+               "pseudo_nouns": "伪深度名词"}
+
+
+def scene_scan(text, data, scene_code=None):
+    """分层词库扫描：层密度、场景匹配、同层共现窗口。不参与打分，只出诊断块。"""
+    lex = data.get("scene_lexicon") or {}
+    if not lex:
+        return None
+    chars = max(len(re.sub(r"\s", "", text)), 1)
+    l1 = lex.get("layer1", {})
+    translate = l1.get("translate", {})
+
+    def count_words(words):
+        out = {}
+        for w in words:
+            n = text.count(w)
+            if n:
+                out[w] = n
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+    layers = {}
+    for lname, words in l1.items():
+        if lname in ("label", "translate"):
+            continue
+        h = count_words(words)
+        layers[lname] = {
+            "name": LAYER_NAMES.get(lname, lname),
+            "distinct": len(h), "total": sum(h.values()),
+            "per1k": round(sum(h.values()) * 1000 / chars, 2),
+            "hits": dict(list(h.items())[:10]),
+            "translate": {k: translate[k] for k in list(h)[:10] if k in translate},
+        }
+
+    scenes = {}
+    for code, cfg in (lex.get("scenes") or {}).items():
+        h = count_words(cfg.get("words", []))
+        scenes[code] = {
+            "label": cfg.get("label", code),
+            "distinct": len(h), "total": sum(h.values()),
+            "per1k": round(sum(h.values()) * 1000 / chars, 2),
+            "hits": dict(list(h.items())[:10]),
+            "boundary": cfg.get("boundary", ""),
+            "deadly_combo": cfg.get("deadly_combo", []),
+            "exempt_nouns": cfg.get("exempt_nouns", []),
+            "rewrite": cfg.get("rewrite", ""),
+        }
+
+    # 同层共现窗口：所有层词的出现位置，找单窗口内不同词最多的一段
+    marks = []
+    for lname, words in l1.items():
+        if lname in ("label", "translate"):
+            continue
+        for w in words:
+            for m in re.finditer(re.escape(w), text):
+                marks.append((m.start(), lname, w))
+    marks.sort()
+    best, best_span = 0, (0, 0)
+    left = 0
+    for right in range(len(marks)):
+        while marks[right][0] - marks[left][0] > WINDOW_CHARS:
+            left += 1
+        seen = {m[2] for m in marks[left:right + 1]}
+        if len(seen) > best:
+            best, best_span = len(seen), (marks[left][0], marks[right][0])
+    window_words = sorted({m[2] for m in marks if best_span[0] <= m[0] <= best_span[1]}) if marks else []
+
+    cross = sum(v["distinct"] for v in layers.values())
+    flags, level = [], ""
+    for key, v in layers.items():
+        if v["distinct"] >= LAYER_HIT_LINE:
+            flags.append(f"{v['name']}同层 {v['distinct']} 个不同词（{v['total']} 次）")
+    if cross >= CROSS_HIT_LINE:
+        flags.append(f"跨层合计 {cross} 个不同词")
+    for code, v in scenes.items():
+        if v["distinct"] >= SCENE_HIT_LINE:
+            flags.append(f"{v['label']} 命中 {v['distinct']} 个词")
+    order = sorted(scenes.items(), key=lambda kv: (-kv[1]["distinct"], -kv[1]["total"]))
+    scene_top = order[0][1]["distinct"] if order else 0
+
+    if best >= SCENE_HIT_LINE or cross >= CROSS_HIT_LINE or scene_top >= 6:
+        level = "重写档"
+    elif flags or best >= LAYER_HIT_LINE or scene_top >= SCENE_HIT_LINE:
+        level = "高危"
+    else:
+        level = "未见同层共现"
+    # 事实锚点降档：有具体数字/时限/金额的文本，套话常是公文传统而非空转。
+    # 降一档但保留原判，交给人做删除测试（阈值不改，只改提示强度）。
+    anchor_n = len(re.findall(r"\d", text))
+    anchor = anchor_n >= ANCHOR_DIGITS
+    raw_level = level
+    # 「只因单场景词多」判高危的，属于软判据；窗口/跨层密集才算硬判据。
+    soft_high = raw_level == "高危" and best < 4 and cross < 5 and scene_top >= SCENE_HIT_LINE
+
+    if anchor and raw_level == "重写档":
+        level = "高危"
+        flags.append(
+            f"文中有数字/时限类事实锚点（数字字符 {anchor_n} 个），按「先看边界」降一档：重写档 → 高危；"
+            f"逐句核这些数字是否真被形容词指代"
+        )
+    elif anchor and soft_high:
+        level = "观察"
+        flags.append(
+            f"文中有数字/时限类事实锚点（数字字符 {anchor_n} 个），且只是单场景词多，降为观察："
+            f"先看这些数字是不是真的被套话指代了"
+        )
+    elif anchor and raw_level != "未见同层共现":
+        flags.append(
+            f"文中有数字/时限类事实锚点（数字字符 {anchor_n} 个），档位不变："
+            f"数字只证明部分句子有事实，不抵消密集堆砌"
+        )
+
+    if scene_code:
+        primary = scene_code
+    elif order and order[0][1]["distinct"]:
+        primary = order[0][0]
+    else:
+        primary = None
+
+    return {
+        "chars": chars,
+        "layers": layers,
+        "scenes": scenes,
+        "scene_rank": [(c, v["label"], v["distinct"], v["total"]) for c, v in order[:3]],
+        "primary": primary,
+        "primary_label": scenes[primary]["label"] if primary in scenes else "",
+        "flags": flags,
+        "anchor": anchor,
+        "raw_level": raw_level,
+        "level": level,
+        "cross_distinct": cross,
+        "window_chars": WINDOW_CHARS,
+        "window_distinct": best,
+        "window_words": window_words[:12],
+    }
+
+
+def scene_rows(sc):
+    """把场景诊断折成两行量化指标，便于与既有 11 行指标并列阅读。"""
+    if not sc:
+        return []
+    top = sc["scene_rank"][0] if sc["scene_rank"] else ("-", "-", 0, 0)
+    return [
+        {"指标": "同层共现（最大窗口）", "值": sc["window_distinct"], "单位": f"词/{WINDOW_CHARS}字",
+         "参考线": f"≥{LAYER_HIT_LINE} 可疑；≥{SCENE_HIT_LINE} 重写档",
+         "超标动作": "逐个走删除测试；同层三连多半是空转"},
+        {"指标": "场景词命中", "值": f"{top[2]}（{top[1]}）", "单位": "不同词/场景",
+         "参考线": f"单场景 ≥{SCENE_HIT_LINE} 个即浓",
+         "超标动作": "先核该场景判断边界，再改；术语不要当黑话删"},
+    ]
+
+
+def quantitative_metrics(text, paras, hits, scene=None):
     """量化指标表：与评分卡互相独立，供逐处核对时定位最该动手的段落。"""
     chars = max(len(re.sub(r"\s", "", text)), 1)
     per1k = lambda n: round(n * 1000 / chars, 2)
@@ -287,6 +482,7 @@ def quantitative_metrics(text, paras, hits):
     if para_lens:
         avg = sum(para_lens) / len(para_lens)
         std = (sum((x - avg) ** 2 for x in para_lens) / len(para_lens)) ** 0.5
+    rows.extend(scene_rows(scene))
     for row in rows:
         if row["指标"] == "长句占比":
             row["值"] = round(long_ratio, 3) if long_ratio is not None else 0
@@ -351,7 +547,7 @@ def grade(hits, m, exempt=False, pass_line=7, rewrite_line=10):
     return rows, total, verdict
 
 
-def suggestions(hits, m, exempt=False):
+def suggestions(hits, m):
     out = []
     if m["three_part_pattern"]:
         out.append("存在「首先/其次/最后」三段式，删掉串场词，让条目自己承担结构。")
@@ -367,17 +563,16 @@ def suggestions(hits, m, exempt=False):
         out.append(f"括号补充 {m['paren_notes']} 处，检查是否有此地无银式标注。")
     if m["long_sentence_ratio"] >= 0.3:
         out.append("长句占比过高，超过 40 字的句子按「一个动作一句」拆开。")
-    if not exempt:
-        top = [h for h in hits if h["level"] == "A"][:5]
-        if top:
-            tags = "、".join(dict.fromkeys(h.get("token") or h.get("syndrome") or h.get("id") for h in top))
-            out.append(f"优先处理的高频命中：{tags}。")
+    top = [h for h in hits if h["level"] == "A"][:5]
+    if top:
+        tags = "、".join(dict.fromkeys(h.get("token") or h.get("syndrome") or h.get("id") for h in top))
+        out.append(f"优先处理的高频命中：{tags}。")
     if not out:
         out.append("未发现明显病灶。再做一次删句测试：任删一句，信息是否有损？")
     return out
 
 
-def render_md(path, text, hits, m, rows, total, verdict, genre_label, exempt):
+def render_md(path, text, hits, m, rows, total, verdict, genre_label, exempt, scene=None):
     lines = ["# 去 AI 味扫描报告", ""]
     lines.append(f"- 文本：`{path}`")
     lines.append(f"- 字数：{m['chars']}　段落：{m['paragraphs']}　句子：{m['sentences']}　平均句长：{m['avg_sentence_len']} 字")
@@ -403,6 +598,52 @@ def render_md(path, text, hits, m, rows, total, verdict, genre_label, exempt):
     else:
         lines.append("无命中。")
     lines.append("")
+    if scene:
+        lines.append("## 场景判定（四层词库）")
+        lines.append("")
+        top = scene["scene_rank"][0] if scene["scene_rank"] else ("-", "-", 0, 0)
+        lines.append(f"- 结论：**{scene['level']}**　跨层不同词 {scene['cross_distinct']} 个　"
+                     f"最大共现窗口 {scene['window_distinct']} 词 / {scene['window_chars']} 字　"
+                     f"主场景 {top[2]} 词")
+        if scene["primary_label"] and top[2]:
+            lines.append(f"- 最像的场景：{scene['primary_label']}")
+        elif not top[2]:
+            lines.append("- 未匹配到明显场景（或文本太短），按体裁走 `--genre` 的评分卡即可")
+        if scene["chars"] < 300:
+            lines.append("- 提示：文本不足 300 字，「处/千字」会被放大，看**不同词数**更稳。")
+        if scene["flags"]:
+            for f in scene["flags"]:
+                lines.append(f"  - {f}")
+        if scene["window_words"]:
+            lines.append(f"- 窗口内共现：{'、'.join(scene['window_words'])}")
+        lines.append("")
+        if scene["cross_distinct"]:
+            lines.append("| 层 | 不同词 | 合计 | 处/千字 | 命中词（→ 直译） |")
+            lines.append("|---|---|---|---|---|")
+            for v in scene["layers"].values():
+                pairs = [f"{w}→{v['translate'].get(w, '')}" if v["translate"].get(w) else w
+                         for w in v["hits"]]
+                lines.append(f"| {v['name']} | {v['distinct']} | {v['total']} | {v['per1k']} | {'；'.join(pairs) or '—'} |")
+        else:
+            lines.append("四层通用词均无命中——这不是好消息就是短文本，看场景表。")
+        lines.append("")
+        if scene["scene_rank"] and scene["scene_rank"][0][2]:
+            lines.append("| 场景 | 不同词 | 合计 |")
+            lines.append("|---|---|---|")
+            for code, label, distinct, total in scene["scene_rank"]:
+                lines.append(f"| {label} | {distinct} | {total} |")
+            lines.append("")
+        prim = scene["scenes"].get(scene["primary"] or "", {})
+        if prim.get("boundary"):
+            lines.append(f"> 判断边界（{prim['label']}）：{prim['boundary']}")
+            lines.append("")
+        if prim.get("deadly_combo"):
+            lines.append("> 本场景的高危连用，逐条核一遍：" + "；".join(prim["deadly_combo"]))
+            lines.append("")
+        if prim.get("exempt_nouns"):
+            lines.append("> 术语豁免（不当黑话删）：" + "、".join(prim["exempt_nouns"]))
+            lines.append("")
+        lines.append("")
     lines.append("## 结构指标")
     lines.append("")
     lines.append("| 指标 | 值 |")
@@ -412,7 +653,7 @@ def render_md(path, text, hits, m, rows, total, verdict, genre_label, exempt):
     lines.append("")
     lines.append("## 建议")
     lines.append("")
-    for s in suggestions(hits, m, exempt):
+    for s in suggestions(hits, m):
         lines.append(f"- {s}")
     lines.append("")
     lines.append("> 命中数只是线索。每一处都要回到判据：删掉这句，读者会缺什么？")
@@ -427,6 +668,8 @@ def main():
     ap.add_argument("--metrics", action="store_true",
                     help="只输出量化指标表（模板密度/句式重复率/结构节奏等）")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
+    ap.add_argument("--scene", help="指定场景词库：official/biz/social/academic/tech/service")
+    ap.add_argument("--list-scenes", action="store_true", help="列出六场景词库与判断边界")
     ap.add_argument("--genre", help="体裁代号，见 --list-genres；不同族阈值不同")
     ap.add_argument("--list-genres", action="store_true", help="列出全部体裁代号与族阈值")
     ap.add_argument("--strict", action="store_true", help="任一 A 级命中即判需修")
@@ -444,6 +687,21 @@ def main():
             print(f"| {key} | {name} | {fl} | {pl} | {rl} | {'是' if ex else '否'} |")
         raise SystemExit(0)
 
+    data = load_data()
+    scenes_meta = (data.get("scene_lexicon") or {}).get("scenes") or {}
+
+    if args.list_scenes:
+        print("| 代号 | 场景 | 词数 | 判断边界 |")
+        print("|---|---|---|---|")
+        for code, cfg in scenes_meta.items():
+            print(f"| {code} | {cfg.get('label')} | {len(cfg.get('words', []))} | {cfg.get('boundary', '')} |")
+        print()
+        print("同层 ≥3 个不同词可疑；跨层 ≥5 个或单窗口 ≥4 个进重写档。删除测试必须人做。")
+        raise SystemExit(0)
+
+    if args.scene and args.scene not in scenes_meta:
+        raise SystemExit(f"未知场景代号: {args.scene}，用 --list-scenes 查看")
+
     if args.genre and args.genre not in GENRES:
         raise SystemExit(f"未知体裁代号: {args.genre}，用 --list-genres 查看")
 
@@ -451,16 +709,19 @@ def main():
         ap.print_help()
         raise SystemExit(0)
 
-    data = load_data()
     text, path = read_text(args)
     if not args.keep_quotes:
         text = strip_quoted(text, skip_tables=args.skip_tables)
 
     words = data["levels"]["A_must_delete"]["words"]
     hits = scan_words(text, words) + scan_patterns(text, data["patterns"])
+    hits += scan_templates(text, data.get("sentence_templates", []), data["patterns"])
+    if not args.genre and not args.scene:
+        hits += scan_service(text, data.get("service_templates", []))
     paras = split_paragraphs(text)
     m = structure_metrics(text, paras)
-    qmetrics = quantitative_metrics(text, paras, hits)
+    scene = scene_scan(text, data, scene_code=args.scene)
+    qmetrics = quantitative_metrics(text, paras, hits, scene=scene)
 
     if args.genre:
         name, fam = GENRES[args.genre]
@@ -483,13 +744,14 @@ def main():
     if args.json:
         print(json.dumps({
             "path": path, "genre": args.genre, "exempt": exempt,
+            "scene": scene,
             "score": total, "verdict": verdict,
             "scorecard": [{"item": r[0], "score": r[1], "basis": r[2]} for r in rows],
             "hits": hits, "metrics": m, "quant_metrics": qmetrics,
-            "suggestions": suggestions(hits, m, exempt),
+            "suggestions": suggestions(hits, m),
         }, ensure_ascii=False, indent=2))
     else:
-        print(render_md(path, text, hits, m, rows, total, verdict, label, exempt))
+        print(render_md(path, text, hits, m, rows, total, verdict, label, exempt, scene))
 
     raise SystemExit(0 if total <= pass_line else 1 if total <= rewrite_line else 2)
 
